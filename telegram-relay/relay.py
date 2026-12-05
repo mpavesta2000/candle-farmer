@@ -15,7 +15,7 @@ import sqlite3
 from threading import Event, Thread
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
-from report_analysis import AnalysisConfig, OpenAIReporter, ReportWorker
+from report_analysis import AnalysisConfig, OpenAIReporter, ReportWorker, submitted_author
 
 MAX_WEBHOOK_BYTES = 1024 * 1024
 MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -199,6 +199,10 @@ def message_event(update, allowed_chat):
     elif chat["id"] < 0 and str(chat["id"]).startswith("-100") and chat.get("type") == "supergroup":
         event["sourceUrl"] = f"https://t.me/c/{str(chat['id'])[4:]}/{event['messageId']}"
 
+    author = submitted_author(message, event["text"])
+    if author is not None:
+        event["submittedBy"] = author
+
     photos.sort(key=lambda photo: int(photo.get("width", 0)) * int(photo.get("height", 0)))
     return (
         event,
@@ -283,6 +287,10 @@ class Events:
             """, (chat, message, insert.lastrowid, event.get("editTimestamp") or event.get("timestamp") or 0,
                   update_id)).fetchone()
             if newer:
+                event.pop("submittedBy", None)
+                event["type"] = "superseded"
+                db.execute("UPDATE events SET payload = ? WHERE cursor = ?",
+                           (json.dumps(event, ensure_ascii=False), insert.lastrowid))
                 return
             db.execute("DELETE FROM report_analyses WHERE chat_id = ? AND message_id = ?", (chat, message))
             if analysis_author is not None:
@@ -343,7 +351,7 @@ class Events:
                 FROM events WHERE chat_id = ? AND cursor > ? ORDER BY cursor LIMIT ?
             """, (chat_id, after, limit + 1)).fetchall()
         entries = self.format_entries(rows[:limit])
-        return {"events": entries, "nextCursor": entries[-1]["cursor"] if entries else after,
+        return {"chatId": chat_id, "events": entries, "nextCursor": entries[-1]["cursor"] if entries else after,
                 "hasMore": len(rows) > limit}
 
     def latest(self, chat_id, before, limit, media, config):
@@ -355,9 +363,11 @@ class Events:
                 FROM events e LEFT JOIN report_analyses a ON a.cursor = e.cursor
                     AND a.author_id IN ({placeholders}) AND a.posted_at >= ?
                 WHERE e.chat_id = ? AND (? IS NULL OR e.cursor < ?)
+                    AND COALESCE(json_extract(e.payload, '$.type'), '') NOT IN ('withdrawn','superseded')
                     AND NOT EXISTS (
                         SELECT 1 FROM events newer WHERE newer.chat_id = e.chat_id
                         AND newer.message_id = e.message_id AND newer.cursor > e.cursor
+                        AND COALESCE(json_extract(newer.payload, '$.type'), '') <> 'superseded'
                     )
                     AND (
                         ? = 'all'
@@ -462,7 +472,14 @@ def handler_for(settings, events, telegram, config=AnalysisConfig()):
                     chat = raw_message.get("chat")
                     message_id = raw_message.get("message_id")
                     if isinstance(chat, dict) and chat.get("id") == settings.chat_id and type(message_id) is int:
-                        events.revoke_analysis(settings.chat_id, message_id)
+                        if "edited_message" in update and message_id > 0:
+                            events.append(update["update_id"], {
+                                "type": "withdrawn", "chatId": settings.chat_id, "messageId": message_id,
+                                "timestamp": raw_message.get("date"), "editTimestamp": raw_message.get("edit_date"),
+                                "text": "",
+                            }, None, None)
+                        else:
+                            events.revoke_analysis(settings.chat_id, message_id)
             except (ValueError, TypeError):
                 self.reply(400)
                 return

@@ -95,7 +95,34 @@ The import checks the group in the link and submits the PDF to a loopback-only e
 
 For the ERP inbox, set `TELEGRAM_RELAY_ORIGIN` to the relay's HTTPS origin and `TELEGRAM_FEED_TOKEN` to its read token in the ERP's private service environment. Open the inbox at `/admin/telegram-inbox` with a ROOT account. For this relay, the England VPS retains the SQLite queue across restarts. Review storage and retention with the company before enabling sustained collection. The feed serves only the configured group. Use a dedicated relay database for this integration.
 
-## Analyze new reports and updates
+## Analyze reports on the ERP using its helper's provider
+
+The relay exposes the configured group ID and submitted messages in the authenticated ascending feed. Messages carry `submittedBy` only when a non-anonymous, non-forwarding author adds `#erp_ai` on its own line. The ERP checks its configured author IDs and cutoff before fetching a source file. It uses the existing `ERP_HELP_API_BASE_URL`, `ERP_HELP_API_KEY` and `ERP_HELP_MODEL` for Responses requests, and stores the resulting reports in the ERP database.
+
+For this setup, leave relay-side AI disabled. Set `TELEGRAM_AI_AUTHOR_IDS` and `TELEGRAM_AI_SINCE` (an ISO UTC timestamp) in the ERP process environment, along with its existing relay origin and feed token. Start the updated ERP. Once an enrolled, informed author sends a new tagged report, the dashboard processes it while the ERP is running. The same withdrawal procedure applies if the author removes the tag.
+
+If you are enrolling yourself and are a group administrator, list the numeric administrator IDs on the relay host using the existing bot:
+
+```bash
+(
+  cd /opt/candle-farmer/telegram-relay || exit 1
+  set -a
+  . /etc/candle-telegram-relay.env
+  set +a
+  python3 -B - <<'PY'
+import os
+from relay import Telegram, bot_token
+
+for entry in Telegram(bot_token()).api("getChatAdministrators", chat_id=int(os.environ["TELEGRAM_CHAT_ID"])):
+    user = entry["user"]
+    if not user.get("is_bot"):
+        name = user.get("username") or user.get("first_name", "")
+        print(user["id"], "".join(character for character in name if character.isprintable()))
+PY
+)
+```
+
+## Optional AI analysis on the relay host
 
 The ROOT dashboard at `/admin/telegram-inbox` shows Persian summaries, extracted vehicle rows, open requests and figures to verify. Analysts can open the original source in each report. Analysis runs in a background worker on the relay host and stores its output in the same queue.
 

@@ -207,6 +207,18 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.response_headers["Content-Type"], "application/pdf")
         self.assertEqual(self.telegram.downloads, [])
 
+    def test_feed_carries_the_verified_opt_in_and_a_protected_edit_withdraws_it(self):
+        author = {"id": 109}
+        self.send(update(80, caption="New stock\n#erp_ai", **{"from": author}))
+        raw = json.loads(self.read()[1])["events"][0]
+        self.assertEqual(raw["submittedBy"], 109)
+        self.send(update(81, kind="edited_message", has_protected_content=True, edit_date=1796500010))
+        latest = json.loads(self.read(FEED_PATH + "?order=newest")[1])["events"]
+        self.assertEqual(latest, [])
+        changes = json.loads(self.read(FEED_PATH + "?after=1")[1])["events"]
+        self.assertEqual(changes[0]["type"], "withdrawn")
+        self.assertNotIn("submittedBy", changes[0])
+
     def test_report_queue_requires_author_specific_opt_in_and_never_extracts_old_posts(self):
         marked = {"caption": "Stock figures\n#erp_ai", "from": {"id": 109}}
         self.send(update(100, **marked))

@@ -84,14 +84,21 @@ class AnalysisConfig:
         return bool(self.key and self.author_ids and self.since > 0)
 
     def author(self, message, event):
-        sender = message.get("from", {})
-        if (not self.enabled or not isinstance(sender, dict) or sender.get("is_bot")
-                or message.get("sender_chat") or message.get("forward_origin")
-                or type(event.get("timestamp")) is not int or event["timestamp"] < self.since
-                or not TAG_LINE.search(event["text"])):
-            return None
-        author_id = sender.get("id")
-        return author_id if type(author_id) is int and author_id in self.author_ids else None
+        author = submitted_author(message, event["text"])
+        if (self.enabled and author in self.author_ids and type(event.get("timestamp")) is int
+                and event["timestamp"] >= self.since):
+            return author
+        return None
+
+
+def submitted_author(message, text):
+    sender = message.get("from")
+    if (not isinstance(sender, dict) or sender.get("is_bot")
+            or message.get("sender_chat") or message.get("forward_origin")
+            or not TAG_LINE.search(text)):
+        return None
+    author_id = sender.get("id")
+    return author_id if type(author_id) is int and author_id > 0 else None
 
 
 class AnalysisUnavailable(Exception):
