@@ -1,6 +1,6 @@
 # Telegram relay for the ERP
 
-This relay runs as a separate process on the England VPS. It accepts Telegram webhooks for one approved group and queues new text, captions, photo references and message edits in SQLite. The ERP syncs the queue over authenticated HTTPS. Photos are downloaded via the relay when requested. The existing Binance candle job has its own process.
+This relay runs as a separate process on the England VPS. It accepts Telegram webhooks for one approved group and queues new text, captions, photos, PDFs, image files and message edits in SQLite. The ERP syncs the queue over authenticated HTTPS. Attachments are downloaded via the relay when requested. The existing Binance candle job has its own process.
 
 ## 1. Create the bot and get the group ID
 
@@ -50,7 +50,7 @@ sudo sh -c 'set -a; . /etc/candle-telegram-relay.env; python3 /opt/candle-farmer
 sudo sh -c 'set -a; . /etc/candle-telegram-relay.env; python3 /opt/candle-farmer/telegram-relay/relay.py status'
 ```
 
-Once the webhook is registered, post a new message and photo in the approved group. The webhook authenticates each delivery, stores it before acknowledging, and ignores protected messages and updates from other chats. Telegram delivers new updates to the service without relying on your phone. Earlier history is outside this live feed.
+Once the webhook is registered, post a new photo and a PDF in the approved group. The webhook authenticates each delivery, stores it before acknowledging, and ignores protected messages and updates from other chats. Telegram delivers new updates to the service without relying on your phone. Earlier history is outside this live feed.
 
 [Telegram webhook registration](https://core.telegram.org/bots/api#setwebhook)
 
@@ -67,7 +67,19 @@ curl --fail --show-error --silent \
 unset RELAY_READ_TOKEN
 ```
 
-The ERP integration should store `nextCursor` after saving each page, then request it as `after` on the next call. `hasMore` indicates another page. Use `chatId` and `messageId` to update an existing item when an edit arrives. The API includes `albumId` for grouping photos. The `photo.preview` and `photo.original` relative paths use the same read token and should be fetched by the ERP server. Treat text and captions as plain text in the ERP.
+The ERP integration should store `nextCursor` after saving each page, then request it as `after` on the next call. `hasMore` indicates another page. Use `chatId` and `messageId` to update an existing item when an edit arrives. The API includes `albumId` for grouping photos. The `photo.preview` and `photo.original` relative paths use the same read token and should be fetched by the ERP server. PDFs and images sent as documents use `document.download` when available. The object includes the original display name, MIME type, declared size, and a `downloadable` flag. Keep thumbnails and file downloads behind the ERP's ROOT permission. Treat text, captions, and filenames as plain text in the ERP.
+
+The hosted Telegram Bot API downloads files up to 20 MB. Known larger files appear in the feed with their metadata, but have no download link. [Telegram file downloads](https://core.telegram.org/bots/api#getfile)
+
+## Updating an existing relay
+
+After pulling the update on the VPS, restart the relay. It upgrades its SQLite queue in place.
+
+```sh
+sudo systemctl restart candle-telegram-relay
+```
+
+Use a new PDF to test the updated feed. Repost a specific PDF from before the update if you need it in the relay.
 
 The ERP inbox and its ROOT access controls are a separate integration step. For this relay, the England VPS retains the SQLite queue across restarts. Review storage and retention with the company before enabling sustained collection. The feed serves only the configured group. Use a dedicated relay database for this integration.
 

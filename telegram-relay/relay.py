@@ -15,11 +15,22 @@ import sqlite3
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 MAX_WEBHOOK_BYTES = 1024 * 1024
-MAX_PHOTO_BYTES = 20 * 1024 * 1024
+MAX_FILE_BYTES = 20 * 1024 * 1024
 SECRET_PATTERN = r"[A-Za-z0-9_-]{32,256}"
 WEBHOOK_PATH = "/telegram-relay/webhook"
 FEED_PATH = "/telegram-relay/v1/events"
 MEDIA_PATH = "/telegram-relay/v1/photos"
+DOCUMENT_PATH = "/telegram-relay/v1/documents"
+DOCUMENT_TYPES = {
+    ".pdf": "application/pdf",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+}
 LOG = logging.getLogger(__name__)
 
 
@@ -61,6 +72,10 @@ class TelegramError(Exception):
     """An upstream request could not be completed."""
 
 
+class FileTooLarge(TelegramError):
+    """The Bot API cannot download this file."""
+
+
 class Telegram:
     def __init__(self, token):
         self.token = token
@@ -93,15 +108,53 @@ class Telegram:
             pass
         raise TelegramError("Telegram did not return a valid result")
 
-    def photo(self, file_id):
+    def download(self, file_id, content_type):
         result = self.api("getFile", file_id=file_id)
         file_path = result.get("file_path", "")
-        if not file_path or int(result.get("file_size", 0)) > MAX_PHOTO_BYTES:
-            raise TelegramError("Photo is no longer available within the Bot API download limit")
-        data = self.request(f"/file/bot{self.token}/{quote(file_path, safe='/')}", MAX_PHOTO_BYTES)
-        if not data.startswith(b"\xff\xd8\xff"):
-            raise TelegramError("Telegram did not return a JPEG photo")
+        if result.get("file_size", 0) > MAX_FILE_BYTES:
+            raise FileTooLarge("File exceeds the Bot API download limit")
+        if not file_path:
+            raise TelegramError("Telegram did not provide a file path")
+        data = self.request(f"/file/bot{self.token}/{quote(file_path, safe='/')}", MAX_FILE_BYTES)
+        if not matches_file_type(data, content_type):
+            raise TelegramError("Telegram did not return the expected file format")
         return data
+
+
+def matches_file_type(data, content_type):
+    if content_type == "image/webp":
+        return data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+    if content_type in {"image/heic", "image/heif"}:
+        return data[4:8] == b"ftyp" and data[8:12] in {
+            b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1",
+        }
+    headers = {
+        "application/pdf": (b"%PDF-",),
+        "image/jpeg": (b"\xff\xd8\xff",),
+        "image/png": (b"\x89PNG\r\n\x1a\n",),
+        "image/gif": (b"GIF87a", b"GIF89a"),
+    }
+    return data.startswith(headers.get(content_type, ()))
+
+
+def document_metadata(document):
+    if not isinstance(document, dict) or not isinstance(document.get("file_id"), str):
+        return None
+    name = document.get("file_name") or ""
+    name = re.sub(r"[\x00-\x1f\x7f]", "", re.split(r"[/\\]", name)[-1])
+    extension = Path(name).suffix.lower()
+    content_type = document.get("mime_type")
+    if not content_type or content_type == "application/octet-stream":
+        content_type = DOCUMENT_TYPES.get(extension)
+    if content_type not in DOCUMENT_TYPES.values():
+        return None
+    size = document.get("file_size")
+    return {
+        "fileName": name or ("document.pdf" if content_type == "application/pdf" else "image"),
+        "contentType": content_type,
+        "size": size,
+        "downloadable": size is None or size <= MAX_FILE_BYTES,
+    }
 
 
 def message_event(update, allowed_chat):
@@ -130,8 +183,12 @@ def message_event(update, allowed_chat):
         return None
     photos = [photo for photo in message.get("photo", [])
               if isinstance(photo, dict) and isinstance(photo.get("file_id"), str)]
-    if not isinstance(event["text"], str) or not (event["text"] or photos):
+    document = message.get("document")
+    details = document_metadata(document)
+    if not isinstance(event["text"], str) or not (event["text"] or photos or details):
         return None
+    if details:
+        event["document"] = details
     username = chat.get("username")
     if isinstance(username, str) and re.fullmatch(r"[A-Za-z0-9_]+", username):
         event["sourceUrl"] = f"https://t.me/{username}/{event['messageId']}"
@@ -139,7 +196,12 @@ def message_event(update, allowed_chat):
         event["sourceUrl"] = f"https://t.me/c/{str(chat['id'])[4:]}/{event['messageId']}"
 
     photos.sort(key=lambda photo: int(photo.get("width", 0)) * int(photo.get("height", 0)))
-    return event, photos[0]["file_id"] if photos else None, photos[-1]["file_id"] if photos else None
+    return (
+        event,
+        photos[0]["file_id"] if photos else None,
+        photos[-1]["file_id"] if photos else None,
+        document["file_id"] if details else None,
+    )
 
 
 class Events:
@@ -148,6 +210,7 @@ class Events:
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode = WAL")
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS events (
                     cursor INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -155,19 +218,24 @@ class Events:
                     chat_id INTEGER NOT NULL,
                     payload TEXT NOT NULL,
                     preview_id TEXT,
-                    original_id TEXT
+                    original_id TEXT,
+                    document_id TEXT
                 )
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
+            if "document_id" not in columns:
+                db.execute("ALTER TABLE events ADD COLUMN document_id TEXT")
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
-    def append(self, update_id, event, preview_id, original_id):
+    def append(self, update_id, event, preview_id, original_id, document_id=None):
         with closing(self.connect()) as db, db:
             db.execute("""
-                INSERT INTO events(update_id, chat_id, payload, preview_id, original_id)
-                VALUES (?, ?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING
-            """, (update_id, event["chatId"], json.dumps(event, ensure_ascii=False), preview_id, original_id))
+                INSERT INTO events(update_id, chat_id, payload, preview_id, original_id, document_id)
+                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING
+            """, (update_id, event["chatId"], json.dumps(event, ensure_ascii=False),
+                  preview_id, original_id, document_id))
 
     def page(self, chat_id, after, limit):
         with closing(self.connect()) as db:
@@ -184,6 +252,8 @@ class Events:
                     "preview": f"{MEDIA_PATH}/{cursor}/preview",
                     "original": f"{MEDIA_PATH}/{cursor}/original",
                 }
+            if message.get("document", {}).get("downloadable"):
+                message["document"]["download"] = f"{DOCUMENT_PATH}/{cursor}"
             entries.append(message)
         return {"events": entries, "nextCursor": entries[-1]["cursor"] if entries else after,
                 "hasMore": len(rows) > limit}
@@ -195,6 +265,14 @@ class Events:
             """, (chat_id, cursor)).fetchone()
         return row[0 if size == "preview" else 1] if row else None
 
+    def document(self, chat_id, cursor):
+        with closing(self.connect()) as db:
+            row = db.execute("""
+                SELECT document_id, payload FROM events
+                WHERE chat_id = ? AND cursor = ? AND document_id IS NOT NULL
+            """, (chat_id, cursor)).fetchone()
+        return (row[0], json.loads(row[1])["document"]) if row else None
+
 
 def handler_for(settings, events, telegram):
     class Handler(BaseHTTPRequestHandler):
@@ -202,11 +280,13 @@ def handler_for(settings, events, telegram):
             super().setup()
             self.connection.settimeout(25)
 
-        def reply(self, status, body=b"", content_type="application/json; charset=utf-8"):
+        def reply(self, status, body=b"", content_type="application/json; charset=utf-8", download=False):
             self.send_response(status)
             self.send_header("Cache-Control", "private, no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Type", content_type)
+            if download:
+                self.send_header("Content-Disposition", "attachment")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             if body:
@@ -264,13 +344,28 @@ def handler_for(settings, events, telegram):
                     if file_id is None:
                         self.reply(404)
                     else:
-                        self.reply(200, telegram.photo(file_id), "image/jpeg")
+                        self.reply(200, telegram.download(file_id, "image/jpeg"), "image/jpeg")
+                    return
+                match = re.fullmatch(re.escape(DOCUMENT_PATH) + r"/([0-9]{1,18})", url.path)
+                if match:
+                    document = events.document(settings.chat_id, int(match[1]))
+                    if document is None:
+                        self.reply(404)
+                    else:
+                        file_id, details = document
+                        if not details["downloadable"]:
+                            raise FileTooLarge("File exceeds the Bot API download limit")
+                        content_type = details["contentType"]
+                        self.reply(200, telegram.download(file_id, content_type), content_type, download=True)
                     return
             except ValueError:
                 self.reply(400)
                 return
+            except FileTooLarge as exc:
+                self.reply_json(413, {"error": str(exc)})
+                return
             except TelegramError as exc:
-                LOG.warning("Could not download photo: %s", exc)
+                LOG.warning("Could not download attachment: %s", exc)
                 self.reply(502)
                 return
             except sqlite3.Error:
