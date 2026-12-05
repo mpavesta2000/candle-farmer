@@ -1,0 +1,329 @@
+"""Receive Telegram webhooks on the VPS and expose an authenticated ERP feed."""
+
+import argparse
+from contextlib import closing
+from dataclasses import dataclass
+from hmac import compare_digest
+from http.client import HTTPException, HTTPSConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import sqlite3
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
+
+MAX_WEBHOOK_BYTES = 1024 * 1024
+MAX_PHOTO_BYTES = 20 * 1024 * 1024
+SECRET_PATTERN = r"[A-Za-z0-9_-]{32,256}"
+WEBHOOK_PATH = "/telegram-relay/webhook"
+FEED_PATH = "/telegram-relay/v1/events"
+MEDIA_PATH = "/telegram-relay/v1/photos"
+LOG = logging.getLogger(__name__)
+
+
+def required(name, pattern):
+    value = os.environ.get(name, "")
+    if not re.fullmatch(pattern, value):
+        raise ValueError(f"Set {name} to a valid value in the relay environment")
+    return value
+
+
+def bot_token():
+    return required("TELEGRAM_BOT_TOKEN", r"[0-9]+:[A-Za-z0-9_-]+")
+
+
+@dataclass(frozen=True)
+class Settings:
+    chat_id: int
+    webhook_secret: str
+    feed_token: str
+    database_path: Path
+    port: int
+
+    @classmethod
+    def from_env(cls):
+        webhook_secret = required("TELEGRAM_WEBHOOK_SECRET", SECRET_PATTERN)
+        feed_token = required("TELEGRAM_FEED_TOKEN", SECRET_PATTERN)
+        if webhook_secret == feed_token:
+            raise ValueError("Use different secrets for the webhook and for the ERP feed")
+        return cls(
+            int(required("TELEGRAM_CHAT_ID", r"-[1-9][0-9]{0,15}")),
+            webhook_secret,
+            feed_token,
+            Path(os.environ.get("TELEGRAM_RELAY_DB", "./relay-data/events.sqlite3")),
+            int(os.environ.get("TELEGRAM_RELAY_PORT", "8788")),
+        )
+
+
+class TelegramError(Exception):
+    """An upstream request could not be completed."""
+
+
+class Telegram:
+    def __init__(self, token):
+        self.token = token
+
+    def request(self, path, max_bytes, fields=None):
+        try:
+            with closing(HTTPSConnection("api.telegram.org", timeout=20)) as connection:
+                if fields is None:
+                    connection.request("GET", path)
+                else:
+                    connection.request("POST", path, urlencode(fields),
+                                       {"Content-Type": "application/x-www-form-urlencoded"})
+                response = connection.getresponse()
+                if response.status != 200:
+                    raise TelegramError(f"Telegram returned HTTP {response.status}")
+                data = response.read(max_bytes + 1)
+        except (OSError, HTTPException):
+            raise TelegramError("Could not contact Telegram") from None
+        if len(data) > max_bytes:
+            raise TelegramError("Telegram response exceeded the configured size")
+        return data
+
+    def api(self, method, **fields):
+        data = self.request(f"/bot{self.token}/{method}", MAX_WEBHOOK_BYTES, fields)
+        try:
+            result = json.loads(data)
+            if result["ok"]:
+                return result["result"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise TelegramError("Telegram did not return a valid result")
+
+    def photo(self, file_id):
+        result = self.api("getFile", file_id=file_id)
+        file_path = result.get("file_path", "")
+        if not file_path or int(result.get("file_size", 0)) > MAX_PHOTO_BYTES:
+            raise TelegramError("Photo is no longer available within the Bot API download limit")
+        data = self.request(f"/file/bot{self.token}/{quote(file_path, safe='/')}", MAX_PHOTO_BYTES)
+        if not data.startswith(b"\xff\xd8\xff"):
+            raise TelegramError("Telegram did not return a JPEG photo")
+        return data
+
+
+def message_event(update, allowed_chat):
+    if not isinstance(update, dict) or type(update.get("update_id")) is not int:
+        raise ValueError("update_id is required")
+    kind = "edited_message" if "edited_message" in update else "message"
+    message = update.get(kind)
+    if not isinstance(message, dict):
+        return None
+    chat = message.get("chat")
+    if (not isinstance(chat, dict) or chat.get("id") != allowed_chat
+            or message.get("has_protected_content") or chat.get("has_protected_content")):
+        return None
+
+    event = {
+        "type": kind,
+        "chatId": chat["id"],
+        "messageId": message.get("message_id"),
+        "timestamp": message.get("date"),
+        "editTimestamp": message.get("edit_date"),
+        "albumId": message.get("media_group_id"),
+        "topicId": message.get("message_thread_id"),
+        "text": message.get("text") or message.get("caption") or "",
+    }
+    if type(event["messageId"]) is not int or event["messageId"] <= 0:
+        return None
+    photos = [photo for photo in message.get("photo", [])
+              if isinstance(photo, dict) and isinstance(photo.get("file_id"), str)]
+    if not isinstance(event["text"], str) or not (event["text"] or photos):
+        return None
+    username = chat.get("username")
+    if isinstance(username, str) and re.fullmatch(r"[A-Za-z0-9_]+", username):
+        event["sourceUrl"] = f"https://t.me/{username}/{event['messageId']}"
+    elif chat["id"] < 0 and str(chat["id"]).startswith("-100") and chat.get("type") == "supergroup":
+        event["sourceUrl"] = f"https://t.me/c/{str(chat['id'])[4:]}/{event['messageId']}"
+
+    photos.sort(key=lambda photo: int(photo.get("width", 0)) * int(photo.get("height", 0)))
+    return event, photos[0]["file_id"] if photos else None, photos[-1]["file_id"] if photos else None
+
+
+class Events:
+    def __init__(self, path):
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self.connect()) as db, db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS events (
+                    cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+                    update_id INTEGER NOT NULL UNIQUE,
+                    chat_id INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    preview_id TEXT,
+                    original_id TEXT
+                )
+            """)
+
+    def connect(self):
+        return sqlite3.connect(self.path, timeout=10)
+
+    def append(self, update_id, event, preview_id, original_id):
+        with closing(self.connect()) as db, db:
+            db.execute("""
+                INSERT INTO events(update_id, chat_id, payload, preview_id, original_id)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING
+            """, (update_id, event["chatId"], json.dumps(event, ensure_ascii=False), preview_id, original_id))
+
+    def page(self, chat_id, after, limit):
+        with closing(self.connect()) as db:
+            rows = db.execute("""
+                SELECT cursor, payload, original_id IS NOT NULL
+                FROM events WHERE chat_id = ? AND cursor > ? ORDER BY cursor LIMIT ?
+            """, (chat_id, after, limit + 1)).fetchall()
+        entries = []
+        for cursor, payload, has_photo in rows[:limit]:
+            message = json.loads(payload)
+            message["cursor"] = cursor
+            if has_photo:
+                message["photo"] = {
+                    "preview": f"{MEDIA_PATH}/{cursor}/preview",
+                    "original": f"{MEDIA_PATH}/{cursor}/original",
+                }
+            entries.append(message)
+        return {"events": entries, "nextCursor": entries[-1]["cursor"] if entries else after,
+                "hasMore": len(rows) > limit}
+
+    def photo_id(self, chat_id, cursor, size):
+        with closing(self.connect()) as db:
+            row = db.execute("""
+                SELECT preview_id, original_id FROM events WHERE chat_id = ? AND cursor = ?
+            """, (chat_id, cursor)).fetchone()
+        return row[0 if size == "preview" else 1] if row else None
+
+
+def handler_for(settings, events, telegram):
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(25)
+
+        def reply(self, status, body=b"", content_type="application/json; charset=utf-8"):
+            self.send_response(status)
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def reply_json(self, status, value):
+            self.reply(status, json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+        def authorized(self, name, expected):
+            # Compare bytes so malformed non-ASCII headers fail cleanly.
+            return compare_digest(self.headers.get(name, "").encode(), expected.encode())
+
+        def do_POST(self):
+            if self.path != WEBHOOK_PATH:
+                self.reply(404)
+                return
+            if not self.authorized("X-Telegram-Bot-Api-Secret-Token", settings.webhook_secret):
+                self.reply(403)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= MAX_WEBHOOK_BYTES:
+                    self.reply(413)
+                    return
+                update = json.loads(self.rfile.read(length))
+                event = message_event(update, settings.chat_id)
+                if event:
+                    events.append(update["update_id"], *event)
+            except (ValueError, TypeError):
+                self.reply(400)
+                return
+            except sqlite3.Error:
+                LOG.error("Could not commit a Telegram update to SQLite")
+                self.reply(503)
+                return
+            self.reply(204)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            if not self.authorized("Authorization", "Bearer " + settings.feed_token):
+                self.reply(401)
+                return
+            try:
+                if url.path == FEED_PATH:
+                    query = parse_qs(url.query)
+                    after = int(query.get("after", ["0"])[0])
+                    limit = int(query.get("limit", ["50"])[0])
+                    if not 0 <= after <= 2**63 - 1 or not 1 <= limit <= 200:
+                        raise ValueError()
+                    self.reply_json(200, events.page(settings.chat_id, after, limit))
+                    return
+                match = re.fullmatch(re.escape(MEDIA_PATH) + r"/([0-9]{1,18})/(preview|original)", url.path)
+                if match:
+                    file_id = events.photo_id(settings.chat_id, int(match[1]), match[2])
+                    if file_id is None:
+                        self.reply(404)
+                    else:
+                        self.reply(200, telegram.photo(file_id), "image/jpeg")
+                    return
+            except ValueError:
+                self.reply(400)
+                return
+            except TelegramError as exc:
+                LOG.warning("Could not download photo: %s", exc)
+                self.reply(502)
+                return
+            except sqlite3.Error:
+                LOG.error("Could not read the SQLite queue")
+                self.reply(503)
+                return
+            self.reply(404)
+
+        def log_message(self, *_args):
+            # Keep update bodies, request paths and credentials out of logs.
+            pass
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", nargs="?", choices=["serve", "discover-chat", "register-webhook", "status"],
+                        default="serve")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        telegram = Telegram(bot_token())
+        if args.command == "discover-chat":
+            updates = telegram.api("getUpdates", limit=100, allowed_updates=json.dumps(["message"]))
+            groups = {}
+            for update in updates:
+                chat = update.get("message", {}).get("chat", {})
+                if chat.get("type") in {"group", "supergroup"}:
+                    groups[chat["id"]] = chat.get("title", "")
+            print(json.dumps(groups, ensure_ascii=False))
+        elif args.command == "register-webhook":
+            origin = urlsplit(os.environ.get("TELEGRAM_RELAY_PUBLIC_ORIGIN", ""))
+            if (origin.scheme != "https" or not origin.hostname or origin.username or origin.password
+                    or origin.path not in {"", "/"} or origin.query or origin.fragment):
+                raise ValueError("Set TELEGRAM_RELAY_PUBLIC_ORIGIN to the public https:// origin")
+            telegram.api("setWebhook", url=origin.geturl().rstrip("/") + WEBHOOK_PATH,
+                         secret_token=required("TELEGRAM_WEBHOOK_SECRET", SECRET_PATTERN),
+                         allowed_updates=json.dumps(["message", "edited_message"]))
+            print("Webhook registered")
+        elif args.command == "status":
+            status = telegram.api("getWebhookInfo")
+            print(json.dumps({"registered": bool(status.get("url")), "pending": status.get("pending_update_count"),
+                              "lastError": status.get("last_error_message")}, ensure_ascii=False))
+        else:
+            settings = Settings.from_env()
+            handler = handler_for(settings, Events(settings.database_path), telegram)
+            with ThreadingHTTPServer(("127.0.0.1", settings.port), handler) as server:
+                LOG.info("Telegram relay listening on loopback port %s", settings.port)
+                server.serve_forever()
+    except (ValueError, TelegramError, OSError, sqlite3.Error) as exc:
+        parser.exit(1, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    main()

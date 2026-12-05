@@ -1,0 +1,20 @@
+[Unit]
+Description=Candle Farmer Telegram relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/candle-telegram-relay.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/candle-farmer/telegram-relay
+ExecStart=/usr/bin/python3 relay.py serve
+Restart=on-failure
+RestartSec=5s
+StateDirectory=candle-telegram-relay
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
