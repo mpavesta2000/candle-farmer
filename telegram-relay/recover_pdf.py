@@ -3,11 +3,12 @@
 import argparse
 import asyncio
 from getpass import getpass
+from http.client import HTTPConnection
 import os
 from pathlib import Path
 import re
 
-from relay import MAX_FILE_BYTES, bot_token, matches_file_type, required
+from relay import IMPORT_PATH, MAX_FILE_BYTES, Settings, bot_token, matches_file_type, required
 
 
 def original_message(link, chat_id):
@@ -76,14 +77,39 @@ def save_pdf(path, data):
         output.write(data)
 
 
+def import_pdf(path, message_id, settings):
+    with path.open("rb") as source:
+        data = source.read(MAX_FILE_BYTES + 1)
+    if len(data) > MAX_FILE_BYTES or not matches_file_type(data, "application/pdf"):
+        raise ValueError("Use a recovered PDF up to 20 MB")
+    connection = HTTPConnection("127.0.0.1", settings.port, timeout=25)
+    try:
+        connection.request("POST", IMPORT_PATH, body=data, headers={
+            "X-Telegram-Message-Id": str(message_id),
+            "X-Telegram-Bot-Api-Secret-Token": settings.webhook_secret,
+            "Content-Type": "application/pdf",
+        })
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"Relay import returned HTTP {response.status}")
+        print(f"Imported Telegram message {message_id} into the relay feed")
+    finally:
+        connection.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("link")
-    parser.add_argument("--output", type=Path, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--output", type=Path)
+    action.add_argument("--import-file", type=Path, help="queue a recovered PDF through the local relay")
     args = parser.parse_args()
     try:
         chat_id = int(required("TELEGRAM_CHAT_ID", r"-[1-9][0-9]{0,15}"))
         channel_id, message_id = original_message(args.link, chat_id)
+        if args.import_file:
+            import_pdf(args.import_file, message_id, Settings.from_env())
+            return
         if args.output.exists():
             raise ValueError("The output file already exists")
         token = bot_token()

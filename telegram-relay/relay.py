@@ -12,7 +12,10 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from threading import Event, Thread
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
+
+from report_analysis import AnalysisConfig, OpenAIReporter, ReportWorker
 
 MAX_WEBHOOK_BYTES = 1024 * 1024
 MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -21,6 +24,7 @@ WEBHOOK_PATH = "/telegram-relay/webhook"
 FEED_PATH = "/telegram-relay/v1/events"
 MEDIA_PATH = "/telegram-relay/v1/photos"
 DOCUMENT_PATH = "/telegram-relay/v1/documents"
+IMPORT_PATH = "/internal/telegram-relay/import-pdf"
 DOCUMENT_TYPES = {
     ".pdf": "application/pdf",
     ".jpg": "image/jpeg",
@@ -225,17 +229,112 @@ class Events:
             columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
             if "document_id" not in columns:
                 db.execute("ALTER TABLE events ADD COLUMN document_id TEXT")
+            if "message_id" not in columns:
+                db.execute("ALTER TABLE events ADD COLUMN message_id INTEGER")
+                db.execute("UPDATE events SET message_id = json_extract(payload, '$.messageId')")
+            db.execute("CREATE INDEX IF NOT EXISTS events_chat_cursor ON events(chat_id, cursor)")
+            db.execute("CREATE INDEX IF NOT EXISTS events_chat_message ON events(chat_id, message_id, cursor)")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS recovered_pdfs (
+                    cursor INTEGER PRIMARY KEY,
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    contents BLOB NOT NULL,
+                    UNIQUE(chat_id, message_id)
+                )
+            """)
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS report_analyses (
+                    cursor INTEGER PRIMARY KEY,
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    author_id INTEGER NOT NULL,
+                    posted_at INTEGER NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    available_at INTEGER NOT NULL DEFAULT 0,
+                    report TEXT,
+                    UNIQUE(chat_id, message_id)
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS pending_reports ON report_analyses(state, available_at)")
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
-    def append(self, update_id, event, preview_id, original_id, document_id=None):
+    def append(self, update_id, event, preview_id, original_id, document_id=None, *, analysis_author=None):
         with closing(self.connect()) as db, db:
-            db.execute("""
-                INSERT INTO events(update_id, chat_id, payload, preview_id, original_id, document_id)
-                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING
-            """, (update_id, event["chatId"], json.dumps(event, ensure_ascii=False),
+            db.execute("BEGIN IMMEDIATE")
+            chat, message = event["chatId"], event.get("messageId")
+            insert = db.execute("""
+                INSERT INTO events(update_id, chat_id, message_id, payload, preview_id, original_id, document_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING
+            """, (update_id, chat, message, json.dumps(event, ensure_ascii=False),
                   preview_id, original_id, document_id))
+            if not insert.rowcount:
+                return
+            newer = db.execute("""
+                SELECT 1 FROM events
+                WHERE chat_id = ? AND message_id = ? AND cursor <> ?
+                    AND (COALESCE(json_extract(payload, '$.editTimestamp'), json_extract(payload, '$.timestamp'), 0), update_id)
+                        > (?, ?)
+                LIMIT 1
+            """, (chat, message, insert.lastrowid, event.get("editTimestamp") or event.get("timestamp") or 0,
+                  update_id)).fetchone()
+            if newer:
+                return
+            db.execute("DELETE FROM report_analyses WHERE chat_id = ? AND message_id = ?", (chat, message))
+            if analysis_author is not None:
+                db.execute("""
+                    INSERT INTO report_analyses(cursor, chat_id, message_id, author_id, posted_at)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (insert.lastrowid, chat, message, analysis_author, event["timestamp"]))
+
+    def revoke_analysis(self, chat_id, message_id):
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM report_analyses WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
+
+    def clear_out_of_scope_analyses(self, chat_id, config):
+        authors = config.author_ids or (-1,)
+        placeholders = ",".join("?" for _ in authors)
+        with closing(self.connect()) as db, db:
+            db.execute(f"""
+                DELETE FROM report_analyses WHERE chat_id = ?
+                    AND (author_id NOT IN ({placeholders}) OR posted_at < ?)
+            """, (chat_id, *authors, config.since))
+
+    def import_pdf(self, chat_id, message_id, data):
+        if not matches_file_type(data, "application/pdf"):
+            raise ValueError("Imported file must be a PDF")
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("""
+                SELECT cursor FROM recovered_pdfs WHERE chat_id = ? AND message_id = ?
+            """, (chat_id, message_id)).fetchone()
+            if existing:
+                return existing[0]
+            last = db.execute("""
+                SELECT payload, preview_id, original_id FROM events
+                WHERE chat_id = ? AND message_id = ? ORDER BY cursor DESC LIMIT 1
+            """, (chat_id, message_id)).fetchone()
+            event = json.loads(last[0]) if last else {
+                "chatId": chat_id, "messageId": message_id, "text": "",
+                "sourceUrl": f"https://t.me/c/{str(chat_id)[4:]}/{message_id}",
+            }
+            previous_document = event.get("document", {})
+            event["type"] = "recovered_message"
+            event["document"] = {
+                "fileName": previous_document.get("fileName") or f"telegram-message-{message_id}.pdf",
+                "contentType": "application/pdf", "size": len(data), "downloadable": True,
+            }
+            cursor = db.execute("""
+                INSERT INTO events(update_id, chat_id, message_id, payload, preview_id, original_id)
+                VALUES ((SELECT min(COALESCE(min(update_id), 0), 0) - 1 FROM events), ?, ?, ?, ?, ?)
+            """, (chat_id, message_id, json.dumps(event, ensure_ascii=False),
+                  last[1] if last else None, last[2] if last else None)).lastrowid
+            db.execute("INSERT INTO recovered_pdfs VALUES (?, ?, ?, ?)", (cursor, chat_id, message_id, data))
+            return cursor
 
     def page(self, chat_id, after, limit):
         with closing(self.connect()) as db:
@@ -243,8 +342,45 @@ class Events:
                 SELECT cursor, payload, original_id IS NOT NULL
                 FROM events WHERE chat_id = ? AND cursor > ? ORDER BY cursor LIMIT ?
             """, (chat_id, after, limit + 1)).fetchall()
+        entries = self.format_entries(rows[:limit])
+        return {"events": entries, "nextCursor": entries[-1]["cursor"] if entries else after,
+                "hasMore": len(rows) > limit}
+
+    def latest(self, chat_id, before, limit, media, config):
+        authors = config.author_ids or (-1,)
+        placeholders = ",".join("?" for _ in authors)
+        with closing(self.connect()) as db:
+            rows = db.execute(f"""
+                SELECT e.cursor, e.payload, e.original_id IS NOT NULL, a.state, a.report
+                FROM events e LEFT JOIN report_analyses a ON a.cursor = e.cursor
+                    AND a.author_id IN ({placeholders}) AND a.posted_at >= ?
+                WHERE e.chat_id = ? AND (? IS NULL OR e.cursor < ?)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM events newer WHERE newer.chat_id = e.chat_id
+                        AND newer.message_id = e.message_id AND newer.cursor > e.cursor
+                    )
+                    AND (
+                        ? = 'all'
+                        OR (? = 'images' AND (e.original_id IS NOT NULL
+                            OR json_extract(e.payload, '$.document.contentType') LIKE 'image/%'))
+                        OR (? = 'pdf' AND json_extract(e.payload, '$.document.contentType') = 'application/pdf')
+                        OR (? = 'board' AND a.cursor IS NOT NULL)
+                        OR (? = 'reports' AND a.state = 'done')
+                        OR (? = 'review' AND (a.state IN ('failed','unsupported') OR (a.state = 'done'
+                            AND (json_extract(a.report, '$.readable') = 0 OR json_extract(a.report, '$.complete') = 0
+                                OR json_array_length(a.report, '$.review') > 0))))
+                    )
+                ORDER BY e.cursor DESC LIMIT ?
+            """, (*authors, config.since, chat_id, before, before, media, media, media, media, media, media, limit + 1)).fetchall()
+        entries = self.format_entries(rows[:limit])
+        has_more = len(rows) > limit
+        return {"events": entries, "nextBefore": entries[-1]["cursor"] if has_more else None,
+                "hasMore": has_more, "analysisEnabled": config.enabled}
+
+    @staticmethod
+    def format_entries(rows):
         entries = []
-        for cursor, payload, has_photo in rows[:limit]:
+        for cursor, payload, has_photo, *analysis in rows:
             message = json.loads(payload)
             message["cursor"] = cursor
             if has_photo:
@@ -254,9 +390,11 @@ class Events:
                 }
             if message.get("document", {}).get("downloadable"):
                 message["document"]["download"] = f"{DOCUMENT_PATH}/{cursor}"
+            if analysis and analysis[0]:
+                state, report = analysis
+                message["analysis"] = {"state": state, "report": json.loads(report) if report else None}
             entries.append(message)
-        return {"events": entries, "nextCursor": entries[-1]["cursor"] if entries else after,
-                "hasMore": len(rows) > limit}
+        return entries
 
     def photo_id(self, chat_id, cursor, size):
         with closing(self.connect()) as db:
@@ -268,13 +406,14 @@ class Events:
     def document(self, chat_id, cursor):
         with closing(self.connect()) as db:
             row = db.execute("""
-                SELECT document_id, payload FROM events
-                WHERE chat_id = ? AND cursor = ? AND document_id IS NOT NULL
+                SELECT e.document_id, e.payload, r.contents FROM events e
+                LEFT JOIN recovered_pdfs r ON r.cursor = e.cursor
+                WHERE e.chat_id = ? AND e.cursor = ? AND (e.document_id IS NOT NULL OR r.cursor IS NOT NULL)
             """, (chat_id, cursor)).fetchone()
-        return (row[0], json.loads(row[1])["document"]) if row else None
+        return (row[0], json.loads(row[1])["document"], row[2]) if row else None
 
 
-def handler_for(settings, events, telegram):
+def handler_for(settings, events, telegram, config=AnalysisConfig()):
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             super().setup()
@@ -300,6 +439,9 @@ def handler_for(settings, events, telegram):
             return compare_digest(self.headers.get(name, "").encode(), expected.encode())
 
         def do_POST(self):
+            if self.path == IMPORT_PATH:
+                self.import_pdf()
+                return
             if self.path != WEBHOOK_PATH:
                 self.reply(404)
                 return
@@ -313,8 +455,14 @@ def handler_for(settings, events, telegram):
                     return
                 update = json.loads(self.rfile.read(length))
                 event = message_event(update, settings.chat_id)
+                raw_message = update.get("edited_message") or update.get("message")
                 if event:
-                    events.append(update["update_id"], *event)
+                    events.append(update["update_id"], *event, analysis_author=config.author(raw_message, event[0]))
+                elif isinstance(raw_message, dict):
+                    chat = raw_message.get("chat")
+                    message_id = raw_message.get("message_id")
+                    if isinstance(chat, dict) and chat.get("id") == settings.chat_id and type(message_id) is int:
+                        events.revoke_analysis(settings.chat_id, message_id)
             except (ValueError, TypeError):
                 self.reply(400)
                 return
@@ -323,6 +471,31 @@ def handler_for(settings, events, telegram):
                 self.reply(503)
                 return
             self.reply(204)
+
+        def import_pdf(self):
+            if not self.authorized("X-Telegram-Bot-Api-Secret-Token", settings.webhook_secret):
+                self.reply(403)
+                return
+            try:
+                message_id = int(self.headers.get("X-Telegram-Message-Id", "0"))
+                size = int(self.headers.get("Content-Length", "0"))
+                if not str(settings.chat_id).startswith("-100") or not 0 < message_id < 2**31:
+                    raise ValueError()
+                if not 0 < size <= MAX_FILE_BYTES:
+                    self.reply(413)
+                    return
+                data = self.rfile.read(size)
+                if len(data) != size:
+                    raise ValueError()
+                cursor = events.import_pdf(settings.chat_id, message_id, data)
+            except (ValueError, TimeoutError):
+                self.reply(400)
+                return
+            except sqlite3.Error:
+                LOG.error("Could not save recovered PDF")
+                self.reply(503)
+                return
+            self.reply_json(200, {"messageId": message_id, "cursor": cursor})
 
         def do_GET(self):
             url = urlsplit(self.path)
@@ -336,7 +509,18 @@ def handler_for(settings, events, telegram):
                     limit = int(query.get("limit", ["50"])[0])
                     if not 0 <= after <= 2**63 - 1 or not 1 <= limit <= 200:
                         raise ValueError()
-                    self.reply_json(200, events.page(settings.chat_id, after, limit))
+                    order = query.get("order", ["oldest"])[0]
+                    if order == "newest":
+                        before = int(query["before"][0]) if "before" in query else None
+                        media = query.get("media", ["all"])[0]
+                        if (before is not None and not 0 < before <= 2**63 - 1
+                                or media not in {"board", "all", "images", "pdf", "reports", "review"}):
+                            raise ValueError()
+                        self.reply_json(200, events.latest(settings.chat_id, before, limit, media, config))
+                    elif order == "oldest":
+                        self.reply_json(200, events.page(settings.chat_id, after, limit))
+                    else:
+                        raise ValueError()
                     return
                 match = re.fullmatch(re.escape(MEDIA_PATH) + r"/([0-9]{1,18})/(preview|original)", url.path)
                 if match:
@@ -352,11 +536,12 @@ def handler_for(settings, events, telegram):
                     if document is None:
                         self.reply(404)
                     else:
-                        file_id, details = document
+                        file_id, details, recovered_contents = document
                         if not details["downloadable"]:
                             raise FileTooLarge("File exceeds the Bot API download limit")
                         content_type = details["contentType"]
-                        self.reply(200, telegram.download(file_id, content_type), content_type, download=True)
+                        data = recovered_contents if recovered_contents is not None else telegram.download(file_id, content_type)
+                        self.reply(200, data, content_type, download=True)
                     return
             except ValueError:
                 self.reply(400)
@@ -412,10 +597,21 @@ def main():
                               "lastError": status.get("last_error_message")}, ensure_ascii=False))
         else:
             settings = Settings.from_env()
-            handler = handler_for(settings, Events(settings.database_path), telegram)
+            config = AnalysisConfig.from_env()
+            events = Events(settings.database_path)
+            if config.since > 0:
+                events.clear_out_of_scope_analyses(settings.chat_id, config)
+            handler = handler_for(settings, events, telegram, config)
+            stop = Event()
             with ThreadingHTTPServer(("127.0.0.1", settings.port), handler) as server:
+                if config.enabled:
+                    worker = ReportWorker(events, settings.chat_id, telegram, TelegramError, config, OpenAIReporter(config))
+                    Thread(target=worker.run, args=(stop,), name="telegram-reports", daemon=True).start()
                 LOG.info("Telegram relay listening on loopback port %s", settings.port)
-                server.serve_forever()
+                try:
+                    server.serve_forever()
+                finally:
+                    stop.set()
     except (ValueError, TelegramError, OSError, sqlite3.Error) as exc:
         parser.exit(1, f"{exc}\n")
 

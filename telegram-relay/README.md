@@ -67,7 +67,7 @@ curl --fail --show-error --silent \
 unset RELAY_READ_TOKEN
 ```
 
-The ERP integration should store `nextCursor` after saving each page, then request it as `after` on the next call. `hasMore` indicates another page. Use `chatId` and `messageId` to update an existing item when an edit arrives. The API includes `albumId` for grouping photos. The `photo.preview` and `photo.original` relative paths use the same read token and should be fetched by the ERP server. PDFs and images sent as documents use `document.download` when available. The object includes the original display name, MIME type, declared size, and a `downloadable` flag. Keep thumbnails and file downloads behind the ERP's ROOT permission. Treat text, captions, and filenames as plain text in the ERP.
+The ERP inbox uses `order=newest`, `media=board|reports|review|all|images|pdf`, and sends the previous page's `nextBefore` as `before`. It shows the most recent revision of each message. The ascending feed also continues to accept `nextCursor` as the next request's `after`. The API includes `albumId` for grouping photos. The `photo.preview` and `photo.original` relative paths use the same read token and should be fetched by the ERP server. PDFs and images sent as documents use `document.download` when available. The object includes the original display name, MIME type, declared size, and a `downloadable` flag. Keep thumbnails and file downloads behind the ERP's ROOT permission. Treat text, captions, and filenames as plain text in the ERP.
 
 The hosted Telegram Bot API downloads files up to 20 MB. Known larger files appear in the feed with their metadata, but have no download link. [Telegram file downloads](https://core.telegram.org/bots/api#getfile)
 
@@ -79,9 +79,33 @@ After pulling the update on the VPS, restart the relay. It upgrades its SQLite q
 sudo systemctl restart candle-telegram-relay
 ```
 
-Use a new PDF to test the updated feed. Repost a specific PDF from before the update if you need it in the relay.
+To queue a PDF already saved by the recovery helper, run this on the relay host with the original message link and its local PDF path:
 
-The ERP inbox and its ROOT access controls are a separate integration step. For this relay, the England VPS retains the SQLite queue across restarts. Review storage and retention with the company before enabling sustained collection. The feed serves only the configured group. Use a dedicated relay database for this integration.
+```sh
+cd /opt/candle-farmer/telegram-relay
+(
+  set -a
+  . /etc/candle-telegram-relay.env
+  set +a
+  python3 -B recover_pdf.py 'https://t.me/c/1234567890/4' --import-file /root/telegram-message-4.pdf
+)
+```
+
+The import checks the group in the link and submits the PDF to a loopback-only endpoint using the webhook secret. Repeating it keeps one recovered entry for that message. The PDF is stored with the queue and served through the authenticated document endpoint. Keep the internal import route out of the public Nginx locations.
+
+For the ERP inbox, set `TELEGRAM_RELAY_ORIGIN` to the relay's HTTPS origin and `TELEGRAM_FEED_TOKEN` to its read token in the ERP's private service environment. Open the inbox at `/admin/telegram-inbox` with a ROOT account. For this relay, the England VPS retains the SQLite queue across restarts. Review storage and retention with the company before enabling sustained collection. The feed serves only the configured group. Use a dedicated relay database for this integration.
+
+## Analyze new reports and updates
+
+The ROOT dashboard at `/admin/telegram-inbox` shows Persian summaries, extracted vehicle rows, open requests and figures to verify. Analysts can open the original source in each report. Analysis runs in a background worker on the relay host and stores its output in the same queue.
+
+Telegram permits exceptions for specific content only with the continued, informed, individual agreement of all relevant users. Share how reports will be sent to OpenAI, what is extracted and retained, and how to withdraw. Enroll only the Telegram numeric IDs of authors who have agreed. An enrolled author adds `#erp_ai` on its own line of the text or caption to submit that specific company report. The author must have permission from any other relevant person included in it. Forwarded posts are excluded, and a marker on an album caption does not authorize its other photos. To withdraw a report, edit the post and remove the marker. To withdraw ongoing participation, remove the author ID and restart the relay. To remove the last author, leave the author list explicitly empty. Images and PDFs supported by the relay and provider are processed directly. Any unsupported or unreadable report stays visible for review.
+
+Edit `/etc/candle-telegram-relay.env` privately on the England VPS. Set `TELEGRAM_AI_API_KEY` to the OpenAI project key, `TELEGRAM_AI_AUTHOR_IDS` to a comma-separated list of consenting author IDs, and `TELEGRAM_AI_SINCE` to the UTC time to begin collecting new reports, using ISO 8601 such as `2026-12-05T18:00:00Z`. The optional `TELEGRAM_AI_MODEL` defaults to `gpt-4.1-mini`. Choose a vision-capable model with structured outputs if overriding it.
+
+Restart only `candle-telegram-relay` after pulling the relay version with `report_analysis.py`. Use one newly marked test message from an enrolled author and refresh the ERP dashboard. The API key belongs only on the relay. The ERP continues to use its relay feed token and enforces ROOT access.
+
+[Telegram content licensing](https://telegram.org/tos/content-licensing) · [OpenAI file inputs](https://developers.openai.com/api/docs/guides/file-inputs)
 
 ## Local test
 
